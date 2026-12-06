@@ -99,7 +99,8 @@ async function processPaidOrder(orderId, env, origin) {
 async function handleBonus(request, env, ctx, url) {
   if (url.pathname === '/api/plugandpay') {
     if (request.method !== 'POST') return new Response('Method not allowed', {status:405});
-    if (!env.PP_WEBHOOK_TOKEN || !safeEqual(url.searchParams.get('token') || '', env.PP_WEBHOOK_TOKEN)) return new Response('Niet gevonden', {status:404});
+    if (!env.PP_API_TOKEN) return new Response('Niet gevonden', {status:404});
+    if (env.PP_WEBHOOK_TOKEN && !safeEqual(url.searchParams.get('token') || '', env.PP_WEBHOOK_TOKEN)) return new Response('Niet gevonden', {status:404});
     let body = {}; try { body = await request.json(); } catch {}
     const id = body.triggerable_id ?? body.data?.id ?? body.order_id;
     if (!id || (body.triggerable_type && !/order/i.test(body.triggerable_type))) return Response.json({ok:true, skipped:true});
