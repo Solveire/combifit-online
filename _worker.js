@@ -7,9 +7,137 @@ async function valid(key) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
   return Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2,'0')).join('') === previewHash;
 }
+// ---- Lanceringsbonus: uitnodiging voor de eerste 20 betalende deelnemers ----
+const BONUSES = [
+  {id:'welkomstpakket', titel:'Welkomstpakket', tekst:'Een JJ\'s Combifit welkomstpakket om fris en gemotiveerd te starten.'},
+  {id:'training-driel', titel:'Maandelijks trainen op locatie in Driel', tekst:'Eén keer per maand samen trainen op onze locatie in Driel.'},
+  {id:'whatsapp-groep', titel:'Exclusieve WhatsApp-groep', tekst:'Toegang tot de besloten WhatsApp-groep met extra tips, motivatie en directe vragen.'}
+];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function bonusSig(secret, orderId) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), {name:'HMAC',hash:'SHA-256'}, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode('bonus:' + orderId));
+  return Array.from(new Uint8Array(sig), n => n.toString(16).padStart(2,'0')).join('').slice(0,32);
+}
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0;
+}
+async function ppGet(env, path) {
+  const r = await fetch('https://api.plugandpay.com' + path, {headers:{Authorization:'Bearer ' + env.PP_API_TOKEN, Accept:'application/json'}});
+  if (!r.ok) throw new Error('Plug&Pay ' + r.status + ' op ' + path.split('?')[0]);
+  return (await r.json()).data;
+}
+const bonusProducts = env => String(env.BONUS_PRODUCT_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+function orderQualifies(order, env) {
+  if (!order) return false;
+  if (order.mode !== 'live' && env.BONUS_ALLOW_TEST !== '1') return false;
+  if (order.payment?.status !== 'paid' || order.is_first === false) return false;
+  const ids = bonusProducts(env);
+  const items = order.items?.data || order.items || [];
+  return items.some(i => ids.length ? ids.includes(String(i.product_id)) : /community|coaching/i.test(i.label || ''));
+}
+async function orderRank(order, env) {
+  const p = new URLSearchParams({payment_status:'paid', is_first:'true', sort:'paid_at', direction:'asc', limit:'50'});
+  if (env.BONUS_ALLOW_TEST !== '1') p.set('mode','live');
+  if (bonusProducts(env).length) p.set('product_id', bonusProducts(env).join(','));
+  if (env.BONUS_START) p.set('since_paid_at', env.BONUS_START);
+  const list = await ppGet(env, '/v2/orders?' + p) || [];
+  const i = list.findIndex(o => String(o.id) === String(order.id));
+  return i < 0 ? null : i + 1;
+}
+async function sendMail(env, {to, subject, html, replyTo}) {
+  const r = await fetch('https://api.resend.com/emails', {method:'POST', headers:{Authorization:'Bearer ' + env.RESEND_API_KEY, 'Content-Type':'application/json'},
+    body: JSON.stringify({from: env.MAIL_FROM || 'JJ\'s Combifit <info@jjscombifitdriel.nl>', to:[].concat(to), subject, html, reply_to: replyTo || env.MAIL_REPLY_TO || 'info@jjscombifitdriel.nl'})});
+  if (!r.ok) throw new Error('Mail mislukt: ' + r.status + ' ' + (await r.text()).slice(0,200));
+}
+function mailShell(inner) {
+  return '<!DOCTYPE html><html lang="nl"><body style="margin:0;background:#f4f1ea;font-family:Roboto,Arial,sans-serif;color:#171818">'
+    + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f1ea;padding:24px 0"><tr><td align="center">'
+    + '<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:12px;overflow:hidden">'
+    + '<tr><td style="background:#171818;padding:28px 32px;color:#d4ad57;font-size:22px;font-weight:700;letter-spacing:.5px">JJ\'s Combifit Online</td></tr>'
+    + '<tr><td style="padding:32px;font-size:16px;line-height:1.6">' + inner + '</td></tr>'
+    + '<tr><td style="background:#171818;padding:18px 32px;color:#bdbdbd;font-size:13px">JJ\'s Combifit Driel · <a href="mailto:info@jjscombifitdriel.nl" style="color:#d4ad57">info@jjscombifitdriel.nl</a></td></tr>'
+    + '</table></td></tr></table></body></html>';
+}
+function inviteMail(name, link) {
+  const list = BONUSES.map(b => '<li style="margin:0 0 10px"><strong>' + esc(b.titel) + '</strong><br>' + esc(b.tekst) + '</li>').join('');
+  return mailShell('<p>Hoi ' + esc(name || 'daar') + ',</p>'
+    + '<p>Welkom bij JJ\'s Combifit Online! Jij hoort bij de <strong>eerste 20 deelnemers</strong>, en dat betekent dat je één lanceringsbonus mag kiezen:</p>'
+    + '<ul style="padding-left:20px">' + list + '</ul>'
+    + '<p style="text-align:center;margin:28px 0"><a href="' + esc(link) + '" style="background:#d4ad57;color:#171818;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:8px;display:inline-block">Kies jouw bonus</a></p>'
+    + '<p>Eén bonus per deelnemer. Kies je bonus zodra het jou uitkomt; wij regelen de rest.</p>'
+    + '<p>Sportieve groet,<br>Dries en het team van JJ\'s Combifit</p>');
+}
+function page(title, inner, status = 200) {
+  return new Response('<!DOCTYPE html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
+    + '<title>' + esc(title) + ' | JJ\'s Combifit Online</title><style>body{margin:0;background:#171818;color:#fff;font-family:Roboto,Arial,sans-serif}main{max-width:620px;margin:0 auto;padding:40px 20px}'
+    + 'h1{color:#d4ad57;font-size:28px}label{display:block;background:#222424;border:2px solid #333;border-radius:12px;padding:16px;margin:12px 0;cursor:pointer}'
+    + 'label:has(input:checked){border-color:#d4ad57}label strong{display:block;font-size:18px}label span{color:#cfcfcf}input[type=radio]{accent-color:#d4ad57;margin-right:8px}'
+    + 'button{background:#d4ad57;color:#171818;border:0;border-radius:8px;font-weight:700;font-size:17px;padding:14px 28px;cursor:pointer;margin-top:12px}a{color:#d4ad57}</style></head>'
+    + '<body><main><h1>' + esc(title) + '</h1>' + inner + '</main></body></html>',
+    {status, headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Robots-Tag':'noindex','Referrer-Policy':'no-referrer'}});
+}
+const cacheKey = (kind, id) => new Request('https://bonus.internal/' + kind + '/' + encodeURIComponent(id));
+async function seen(kind, id) { try { return !!(await caches.default.match(cacheKey(kind, id))); } catch { return false; } }
+async function mark(kind, id) { try { await caches.default.put(cacheKey(kind, id), new Response('1', {headers:{'Cache-Control':'max-age=31536000'}})); } catch {} }
+async function processPaidOrder(orderId, env, origin) {
+  if (await seen('invite', orderId)) return 'al verstuurd';
+  const order = await ppGet(env, '/v2/orders/' + encodeURIComponent(orderId) + '?include=billing,items,payment');
+  if (!orderQualifies(order, env)) return 'telt niet mee';
+  const rank = await orderRank(order, env);
+  const limit = Number(env.BONUS_LIMIT || 20);
+  const c = order.billing?.contact || order.billing?.data?.contact || {};
+  if (!rank || rank > limit) return 'buiten de eerste ' + limit;
+  const link = origin + '/bonus?o=' + encodeURIComponent(order.id) + '&s=' + await bonusSig(env.BONUS_SECRET, String(order.id));
+  await sendMail(env, {to: c.email, subject: 'Jij bent één van de eerste 20: kies jouw lanceringsbonus', html: inviteMail(c.firstname, link)});
+  await mark('invite', orderId);
+  if (env.BONUS_NOTIFY) await sendMail(env, {to: env.BONUS_NOTIFY.split(','), replyTo: c.email, subject: 'Bonusuitnodiging verstuurd (#' + rank + ' van ' + limit + ')',
+    html: mailShell('<p>Deelnemer <strong>' + rank + ' van ' + limit + '</strong> heeft betaald en kreeg de bonusuitnodiging.</p><p>' + esc((c.firstname || '') + ' ' + (c.lastname || '')) + '<br>' + esc(c.email) + '<br>Order ' + esc(order.id) + '</p>')});
+  return 'uitnodiging #' + rank;
+}
+async function handleBonus(request, env, ctx, url) {
+  if (url.pathname === '/api/plugandpay') {
+    if (request.method !== 'POST') return new Response('Method not allowed', {status:405});
+    if (!env.PP_WEBHOOK_TOKEN || !safeEqual(url.searchParams.get('token') || '', env.PP_WEBHOOK_TOKEN)) return new Response('Niet gevonden', {status:404});
+    let body = {}; try { body = await request.json(); } catch {}
+    const id = body.triggerable_id ?? body.data?.id ?? body.order_id;
+    if (!id || (body.triggerable_type && !/order/i.test(body.triggerable_type))) return Response.json({ok:true, skipped:true});
+    ctx.waitUntil(processPaidOrder(String(id), env, 'https://online.jjscombifitdriel.nl').then(r => console.log('bonus', id, r)).catch(e => console.error('bonus', id, e.message)));
+    return Response.json({ok:true});
+  }
+  const o = url.searchParams.get('o') || '';
+  const okSig = o && env.BONUS_SECRET && safeEqual(url.searchParams.get('s') || '', await bonusSig(env.BONUS_SECRET, o));
+  if (url.pathname === '/bonus' || url.pathname === '/bonus/') {
+    if (!okSig) return page('Link niet geldig', '<p>Deze bonuslink klopt niet of is onvolledig. Open de link opnieuw vanuit je mail of mail ons via <a href="mailto:info@jjscombifitdriel.nl">info@jjscombifitdriel.nl</a>.</p>', 404);
+    if (await seen('choice', o)) return page('Je bonus is al gekozen', '<p>We hebben jouw keuze al ontvangen. Wil je iets wijzigen? Mail ons via <a href="mailto:info@jjscombifitdriel.nl">info@jjscombifitdriel.nl</a>.</p>');
+    const opts = BONUSES.map((b, i) => '<label><input type="radio" name="bonus" value="' + b.id + '"' + (i ? '' : ' required') + '><strong>' + esc(b.titel) + '</strong><span>' + esc(b.tekst) + '</span></label>').join('');
+    return page('Kies jouw lanceringsbonus', '<p>Jij hoort bij de eerste 20 deelnemers van JJ\'s Combifit Online. Kies hieronder één bonus.</p>'
+      + '<form method="post" action="/api/bonus?o=' + esc(encodeURIComponent(o)) + '&s=' + esc(url.searchParams.get('s')) + '">' + opts + '<button type="submit">Bevestig mijn keuze</button></form>');
+  }
+  if (url.pathname === '/api/bonus') {
+    if (request.method !== 'POST') return new Response('Method not allowed', {status:405});
+    if (!okSig) return page('Link niet geldig', '<p>Deze bonuslink klopt niet. Mail ons via <a href="mailto:info@jjscombifitdriel.nl">info@jjscombifitdriel.nl</a>.</p>', 404);
+    if (await seen('choice', o)) return page('Je bonus is al gekozen', '<p>We hebben jouw keuze al ontvangen.</p>');
+    const form = await request.formData();
+    const bonus = BONUSES.find(b => b.id === form.get('bonus'));
+    if (!bonus) return page('Kies een bonus', '<p>Kies één van de drie bonussen. <a href="/bonus?o=' + esc(encodeURIComponent(o)) + '&s=' + esc(url.searchParams.get('s')) + '">Terug</a></p>', 400);
+    let c = {};
+    try { const order = await ppGet(env, '/v2/orders/' + encodeURIComponent(o) + '?include=billing'); c = order.billing?.contact || order.billing?.data?.contact || {}; } catch (e) { console.error('bonus keuze order', e.message); }
+    const naam = ((c.firstname || '') + ' ' + (c.lastname || '')).trim();
+    await sendMail(env, {to: (env.BONUS_NOTIFY || 'info@jjscombifitdriel.nl').split(','), replyTo: c.email, subject: 'Bonuskeuze: ' + bonus.titel + (naam ? ' (' + naam + ')' : ''),
+      html: mailShell('<p><strong>' + esc(naam || 'Een deelnemer') + '</strong> koos de bonus <strong>' + esc(bonus.titel) + '</strong>.</p><p>' + esc(c.email || '') + '<br>Order ' + esc(o) + '</p>')});
+    await mark('choice', o);
+    if (c.email) ctx.waitUntil(sendMail(env, {to: c.email, subject: 'Je bonus is vastgelegd: ' + bonus.titel,
+      html: mailShell('<p>Hoi ' + esc(c.firstname || 'daar') + ',</p><p>Top, je hebt gekozen voor <strong>' + esc(bonus.titel) + '</strong>. We nemen contact met je op over de verdere details.</p><p>Sportieve groet,<br>Dries en het team van JJ\'s Combifit</p>')}).catch(e => console.error('bevestiging', e.message)));
+    return page('Je bonus is vastgelegd', '<p>Je koos voor <strong>' + esc(bonus.titel) + '</strong>. Je ontvangt een bevestiging per mail en we nemen contact met je op over de details.</p><p><a href="/">Terug naar JJ\'s Combifit Online</a></p>');
+  }
+  return null;
+}
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === '/api/plugandpay' || url.pathname === '/api/bonus' || url.pathname === '/bonus' || url.pathname === '/bonus/') return handleBonus(request, env, ctx, url);
     if (url.pathname === '/preview') {
       if (!await valid(url.searchParams.get('key'))) return new Response('Niet gevonden', {status:404,headers:securityHeaders});
       return new Response(null, {status:303,headers:{...securityHeaders,Location:url.hostname === 'online.jjscombifitdriel.nl' ? '/' : '/programma', 'Set-Cookie':'combifit_preview='+url.searchParams.get('key')+'; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800'}});

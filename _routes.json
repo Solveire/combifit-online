@@ -1,11 +1,1 @@
-{
-  "version": 1,
-  "include": [
-    "/",
-    "/index.html",
-    "/preview",
-    "/programma",
-    "/programma/*"
-  ],
-  "exclude": []
-}
+{"version": 1, "include": ["/", "/index.html", "/preview", "/programma", "/programma/*", "/api/plugandpay", "/api/bonus", "/bonus", "/bonus/"], "exclude": []}
